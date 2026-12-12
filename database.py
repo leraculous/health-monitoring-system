@@ -3,7 +3,7 @@ import hashlib
 import hmac
 from datetime import datetime, date
 from sqlalchemy import (
-    create_engine, Column, Integer, String, Float, Boolean, Date,
+    create_engine, event, Column, Integer, String, Float, Boolean, Date,
     DateTime, Text, ForeignKey, UniqueConstraint, CheckConstraint
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
@@ -17,6 +17,13 @@ engine = create_engine(
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+if DATABASE_URL.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_conn, _):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
 
 def hash_password(password: str, salt: bytes = None) -> str:
