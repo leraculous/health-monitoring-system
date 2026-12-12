@@ -69,7 +69,15 @@ def import_zenodo_activity(csv_path_or_buffer, actor_user_id: int = None) -> dic
     df["date"] = pd.to_datetime(df["date"]).dt.date
     session = SessionLocal()
 
-    stats = {"total": len(df), "valid": 0, "low_wear": 0, "outlier": 0, "mvpa_zeros_filled": 0, "users": 0}
+    stats = {
+        "total": len(df),
+        "valid": 0,
+        "low_wear": 0,
+        "outlier": 0,
+        "mvpa_zeros_filled": 0,
+        "skipped_no_consent": 0,
+        "users": 0,
+    }
     try:
         doctor = session.query(User).filter_by(role="doctor").first()
         source = session.query(DataSource).filter_by(source_name="Fitbit (Zenodo 8018238)").first()
@@ -96,8 +104,12 @@ def import_zenodo_activity(csv_path_or_buffer, actor_user_id: int = None) -> dic
 
         for row in df.to_dict(orient="records"):
             pat = profiles_cache[str(row["user_id"])]
-            rec_date = row["date"]
+            # если пациент отозвал согласие на обработку данных, новые записи не загружаем
+            if not pat.consent_given:
+                stats["skipped_no_consent"] += 1
+                continue
 
+            rec_date = row["date"]
             wear_min = _to_int(row.get("active_fitbit__sum"))
             steps = _to_int(row.get("steps__sum"))
             mvpa = _to_int(row.get("steps__mvpa__sum"))
@@ -147,7 +159,7 @@ def import_zenodo_activity(csv_path_or_buffer, actor_user_id: int = None) -> dic
         log_event(
             session, actor_user_id, "IMPORT_CSV",
             f"Zenodo 8018238: загружено {stats['total']} строк (valid={stats['valid']}, "
-            f"low_wear={stats['low_wear']}, outlier={stats['outlier']})"
+            f"low_wear={stats['low_wear']}, outlier={stats['outlier']}, skipped={stats['skipped_no_consent']})"
         )
         return stats
     finally:
@@ -155,7 +167,7 @@ def import_zenodo_activity(csv_path_or_buffer, actor_user_id: int = None) -> dic
 
 
 def import_zenodo_surveys(csv_path_or_buffer, actor_user_id: int = None) -> dict:
-    # загрузка ежедневных анкет самооценки из Zenodo
+    # загрузка ежедневных анкет самооценки только для пациентов с действующим согласием
     df = pd.read_csv(csv_path_or_buffer)
     dt_col = "survey_start_datetime" if "survey_start_datetime" in df.columns else "one_click_submitted_datetime"
     df["report_date"] = pd.to_datetime(df[dt_col], errors="coerce").dt.date
@@ -164,7 +176,10 @@ def import_zenodo_surveys(csv_path_or_buffer, actor_user_id: int = None) -> dict
     session = SessionLocal()
     loaded = 0
     try:
-        profiles = {p.external_code: p.patient_id for p in session.query(PatientProfile).all()}
+        profiles = {
+            p.external_code: p.patient_id
+            for p in session.query(PatientProfile).filter_by(consent_given=True).all()
+        }
         existing = {(r.patient_id, r.report_date): r for r in session.query(SelfReport).all()}
 
         act_col = next((c for c in df.columns if "usual_activities" in c.lower()), None)
@@ -216,7 +231,7 @@ def import_garmin_xlsx(xlsx_path_or_buffer, actor_user_id: int = None) -> dict:
         | set(df_spo2["username"].dropna().astype(str))
     )
 
-    # вечерний отход ко сну (например, 22:40) сдвигаем на дату следующего утра (+4 ч), чтобы не сливать две ночи в одну дату
+    # вечерний отход ко сну (например, 22:40) сдвигаем на дату следующего утра (+4 ч)
     df_sleep["ts"] = pd.to_datetime(df_sleep["timestamp"], errors="coerce")
     df_sleep = df_sleep.dropna(subset=["username", "ts"]).copy()
     df_sleep["record_date"] = (df_sleep["ts"] + pd.Timedelta(hours=4)).dt.date
@@ -281,6 +296,7 @@ def import_garmin_xlsx(xlsx_path_or_buffer, actor_user_id: int = None) -> dict:
         "valid": 0,
         "low_wear": 0,
         "outlier": 0,
+        "skipped_no_consent": 0,
         "date_min": str(merged["record_date"].min()),
         "date_max": str(merged["record_date"].max()),
     }
@@ -310,8 +326,11 @@ def import_garmin_xlsx(xlsx_path_or_buffer, actor_user_id: int = None) -> dict:
 
         for row in merged.to_dict(orient="records"):
             pat = profiles_cache[row["username"]]
-            rec_date = row["record_date"]
+            if not pat.consent_given:
+                stats["skipped_no_consent"] += 1
+                continue
 
+            rec_date = row["record_date"]
             steps = _to_int(row.get("steps_sum"))
             mvpa = _to_int(row.get("mvpa_minutes"))
             total_sleep = _to_int(row.get("total_asleep_minutes"))
@@ -347,7 +366,7 @@ def import_garmin_xlsx(xlsx_path_or_buffer, actor_user_id: int = None) -> dict:
         log_event(
             session, actor_user_id, "IMPORT_EXTERNAL_CSV",
             f"{src_name}: загружено {stats['daily_merged']} записей, участников: {stats['users_loaded']} "
-            f"(valid={stats['valid']}, outlier={stats['outlier']})"
+            f"(valid={stats['valid']}, outlier={stats['outlier']}, skipped={stats['skipped_no_consent']})"
         )
         return stats
     finally:
@@ -380,7 +399,7 @@ def import_generic_wearable_csv(csv_path_or_buffer, source_name: str = "Внеш
     df = df.dropna(subset=["_date"])
 
     session = SessionLocal()
-    stats = {"loaded": 0, "valid": 0, "low_wear": 0, "outlier": 0}
+    stats = {"loaded": 0, "valid": 0, "low_wear": 0, "outlier": 0, "skipped_no_consent": 0}
     try:
         doctor = session.query(User).filter_by(role="doctor").first()
         source = session.query(DataSource).filter_by(source_name=source_name).first()
@@ -392,6 +411,10 @@ def import_generic_wearable_csv(csv_path_or_buffer, source_name: str = "Внеш
         for row in df.to_dict(orient="records"):
             u_code = f"EXT_{row[c_user]}" if c_user and pd.notna(row.get(c_user)) else "EXT_01"
             pat = _get_or_create_patient(session, u_code, doctor.user_id, group_name="Внешний тест")
+            if not pat.consent_given:
+                stats["skipped_no_consent"] += 1
+                continue
+
             steps = _to_int(row.get(c_steps)) if c_steps else None
             sleep_m = _to_int(row.get(c_sleep)) if c_sleep else None
             rhr = _to_float(row.get(c_rhr)) if c_rhr else None
